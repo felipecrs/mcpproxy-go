@@ -497,6 +497,68 @@
       },
       "description": "Profiles are optional named, server-scoped views exposed at /mcp/p/\u003cname\u003e (Spec 057). Absent/empty is fully supported — /mcp is unchanged and configs without this key serialize byte-identically (SC-004)."
     },
+    "services": {
+      "type": [
+        "null",
+        "array"
+      ],
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Unique service name."
+          },
+          "command": {
+            "type": "string",
+            "description": "Program to run; it must stay in the foreground."
+          },
+          "args": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Arguments for command."
+          },
+          "env": {
+            "type": "object",
+            "description": "Extra environment; values may be ${env:NAME} or ${keyring:NAME} references.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "working_dir": {
+            "type": "string",
+            "description": "Working directory for command."
+          },
+          "ready_url": {
+            "type": "string",
+            "description": "ReadyURL tells when the service is ready: an http(s):// URL is ready once it answers with a status below 500, a tcp://host:port once the port accepts a connection. Empty: ready as soon as the process started."
+          },
+          "used_by": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "UsedBy names the servers that need this service. Empty: the service runs whenever it is enabled."
+          },
+          "enabled": {
+            "type": [
+              "null",
+              "boolean"
+            ],
+            "description": "Default true."
+          }
+        }
+      },
+      "description": "Services are long-running helper processes mcpproxy keeps running for the servers that need them (see ServiceConfig). Absent means none."
+    },
     "anonymous_profile": {
       "type": "string",
       "description": "AnonymousProfile confines every caller whose request authenticates as credential kind \"anonymous\" (no credential, or an unrecognised non-agent token accepted by the require_mcp_auth:false back-compat branch) to the named profile (Spec 108 FR-008). Empty (default) means unconfined, legacy anonymous behaviour. A name that does not match any configured profile resolves anonymous callers to deny-all and is reported as a validation warning (data-model.md §1)."
