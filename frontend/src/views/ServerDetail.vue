@@ -107,6 +107,11 @@
                 </button>
               </li>
               <li>
+                <button @click="openRename" :disabled="actionLoading" data-test="server-detail-menu-rename">
+                  Rename…
+                </button>
+              </li>
+              <li>
                 <button @click="refreshData" :disabled="actionLoading">
                   <span v-if="actionLoading" class="loading loading-spinner loading-xs"></span>
                   Refresh
@@ -1622,6 +1627,14 @@
       </div>
     </div>
 
+    <RenameServerDialog
+      v-if="server"
+      :open="renameOpen"
+      :server-name="server.name"
+      @close="renameOpen = false"
+      @renamed="onServerRenamed"
+    />
+
     <!-- Hints Panel (Bottom of Page) -->
     <CollapsibleHintsPanel :hints="serverDetailHints" />
   </div>
@@ -1648,6 +1661,7 @@ import ReviewScreen from '@/components/ReviewScreen.vue'
 import StatusPill from '@/components/StatusPill.vue'
 import { serverReason } from '@/utils/serverReason'
 import ServerFacts from '@/components/ServerFacts.vue'
+import RenameServerDialog from '@/components/RenameServerDialog.vue'
 import ServerOAuthCard from '@/components/ServerOAuthCard.vue'
 import type { AttentionTarget } from '@/utils/serverDetailFacts'
 import SkillsPanel from '@/components/skills/SkillsPanel.vue'
@@ -1685,6 +1699,20 @@ interface Props {
 const props = defineProps<Props>()
 const route = useRoute()
 const router = useRouter()
+
+// Rename moves the server (and its approvals, sign-in and references) to a new
+// name; the page follows it to the new address.
+const renameOpen = ref(false)
+function openRename() {
+  // The Actions dropdown stays open while it holds focus; close it first.
+  ;(document.activeElement as HTMLElement | null)?.blur()
+  renameOpen.value = true
+}
+async function onServerRenamed(newName: string) {
+  renameOpen.value = false
+  await serversStore.fetchServers(true)
+  await router.replace(`/servers/${encodeURIComponent(newName)}`)
+}
 
 const serversStore = useServersStore()
 const systemStore = useSystemStore()
