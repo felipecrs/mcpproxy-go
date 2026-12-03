@@ -573,6 +573,26 @@ evidence move to the new name. Tool-call history is purged with the old name.
 is taken or already referenced, or a wildcard rule matches the two names
 differently; `403` for agent tokens. See [Renaming a server](../features/server-rename.md).
 
+#### POST /api/v1/servers/{name}/rename
+
+Rename a server, keeping its approvals, quarantine state and OAuth login. Body:
+`{"new_name": "github"}`. One config commit renames the entry and rewrites every
+reference (profile server lists, allow/deny/classify rules, server-edition access
+grants, the `allowed_servers` of ownerless agent tokens); in the same storage
+transaction the server's approvals, tool hashes, baseline marker, skill reviews,
+OAuth tokens and DCR client (re-sealed when encrypted), integrity baseline and scan
+evidence move to the new name. Tool-call history is purged with the old name.
+
+```json
+{"success": true, "data": {"from": "gh", "to": "github",
+  "moved": {"tool_approvals": 2, "oauth_tokens": 1, "agent_token_scopes": 1},
+  "purged": {"server_identities": 1, "upstreams": 1}, "profiles": ["work"]}}
+```
+
+`404` unknown server; `400` missing or invalid `new_name`; `409` when the new name
+is taken or already referenced, or a wildcard rule matches the two names
+differently; `403` for agent tokens. See [Renaming a server](../features/server-rename.md).
+
 #### Removal and incarnation
 
 Removing a server (`DELETE /api/v1/servers/{id}`, MCP `upstream_servers remove`,
@@ -1300,6 +1320,22 @@ approve` and the MCP `quarantine_security` approval operations stay unbound.
 | macOS tray with #1572, Web UI, CLI | unbound (no fingerprints in the review) | bound and validated |
 
 ### Catalog
+
+#### Services
+
+Administrator-only routes for [services](../features/services.md), the helper processes servers wait for. Agent tokens get `403`.
+
+| Method and path | Does |
+|---|---|
+| `GET /api/v1/services` | `{ "services": [ServiceView] }`: each service's config (with `depends_on`) plus `enabled`, `status` (`state` = `disabled`, `idle`, `starting`, `running` or `restarting`, `pid`, `started_at`, `ready_at`, `restarts`, `last_error`, `next_start_at`, and `waiting_for`: the service it waits for before it starts), `used_by` (the servers whose `depends_on` names it) and `needed_by` (the services whose `depends_on` names it); both read-only. |
+| `POST /api/v1/services` | Add a service (body: the service config). `201`; `400` when invalid; `409` when the name is taken. |
+| `GET /api/v1/services/{name}` | One `ServiceView`; `404` when unknown. |
+| `PUT /api/v1/services/{name}` | Replace a service. A change to `command`, `args`, `env`, `working_dir` or `ready_url` restarts it. A service cannot be renamed (`400`). |
+| `DELETE /api/v1/services/{name}` | Stop and remove the service; `409` while another service's `depends_on` names it. |
+| `POST /api/v1/services/{name}/restart` | Restart now; `409` while it is not started (disabled, no server needs it, or it waits for another service). |
+| `GET /api/v1/services/{name}/logs?tail=200` | `{ "lines": [...] }`, the last lines of output, oldest first (at most 500 kept, credentials masked). |
+
+A server waiting for a service reports it in its `health`: `summary` "Waiting for service &lt;name&gt;", level `healthy` while the service starts and `degraded` when it is disabled or restarting after a failure. State changes are published on `/events` as `services.changed` (dropped for scoped callers).
 
 #### GET /api/v1/catalog/search
 
