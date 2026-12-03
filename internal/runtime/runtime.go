@@ -3497,6 +3497,7 @@ func (r *Runtime) GetAllServers() ([]map[string]interface{}, error) {
 		// Add user_logged_out flag from managed client
 		// This indicates if the user explicitly logged out, which prevents auto-reconnection
 		var userLoggedOut bool
+		var signInURL, signInMessage string
 		// MCP-2084: call-time OAuth requirement — set when an anonymously-connected
 		// server rejected a tools/call with "authorization required". Drives a
 		// proactive Sign-in CTA even though the server looks connected.
@@ -3504,6 +3505,7 @@ func (r *Runtime) GetAllServers() ([]map[string]interface{}, error) {
 		if r.upstreamManager != nil {
 			if client, exists := r.upstreamManager.GetClient(serverStatus.Name); exists && client != nil {
 				userLoggedOut = client.IsUserLoggedOut()
+				signInURL, signInMessage = client.PendingURLSignIn()
 			}
 		}
 		serverMap["user_logged_out"] = userLoggedOut
@@ -3529,6 +3531,8 @@ func (r *Runtime) GetAllServers() ([]map[string]interface{}, error) {
 			HasRefreshToken:       hasRefreshToken,
 			UserLoggedOut:         userLoggedOut,
 			CallTimeOAuthRequired: callTimeOAuthRequired,
+			SignInURL:             signInURL,
+			SignInMessage:         signInMessage,
 			ToolCount:             availableToolCount,
 			MissingSecret:         health.ExtractMissingSecret(lastError),
 			OAuthConfigErr:        health.ExtractOAuthConfigError(lastError),
@@ -3950,6 +3954,15 @@ func (r *Runtime) ServerAwaitsOAuthLogin(serverName string) bool {
 	}
 	client, exists := r.upstreamManager.GetClient(serverName)
 	return exists && client != nil && !client.Retired() && client.GetState() == upstreamtypes.StatePendingAuth
+}
+
+// OpenURLSignIn opens the sign-in page an upstream asked for with a URL
+// elicitation; confirmedURL is the URL the user was shown.
+func (r *Runtime) OpenURLSignIn(serverName, confirmedURL string) (*core.OAuthStartResult, error) {
+	if r.upstreamManager == nil {
+		return nil, fmt.Errorf("upstream manager not available")
+	}
+	return r.upstreamManager.OpenURLSignIn(serverName, confirmedURL)
 }
 
 // TriggerOAuthLoginQuick implements RuntimeOperations interface for management service.

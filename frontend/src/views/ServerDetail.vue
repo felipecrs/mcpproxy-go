@@ -89,7 +89,7 @@
                 </button>
               </li>
               <li v-if="canSignIn">
-                <button @click="triggerOAuth" :disabled="actionLoading" data-test="server-detail-menu-login">
+                <button @click="startSignIn" :disabled="actionLoading" data-test="server-detail-menu-login">
                   <span v-if="actionLoading" class="loading loading-spinner loading-xs"></span>
                   {{ server.authenticated || server.connected ? 'Sign in again' : 'Sign in' }}
                 </button>
@@ -136,6 +136,8 @@
           :docs-url="server.diagnostic?.docs_url"
           :quarantined="server.quarantined"
           :loading="actionLoading"
+          :detail="server.health?.sign_in_url ? server.health?.detail : undefined"
+          :sign-in-url="server.health?.sign_in_url"
           @login="triggerOAuth"
         />
 
@@ -1998,7 +2000,7 @@ async function runPrimaryAction() {
   const s = server.value
   if (!s) return
   switch (primaryAction.value) {
-    case 'login': await triggerOAuth(); break
+    case 'login': await startSignIn(); break
     case 'restart': await restartServer(); break
     case 'enable': await toggleEnabled(); break
     case 'approve': handleApproveClick(); break
@@ -3412,12 +3414,25 @@ async function restartServer() {
   }
 }
 
-async function triggerOAuth() {
+// startSignIn is Log in from anywhere but the sign-in panel. A server's own
+// sign-in page opens only from the panel that shows its URL, so for one the
+// panel is brought into view with its Log in focused instead.
+async function startSignIn() {
+  if (!server.value?.health?.sign_in_url) return triggerOAuth()
+  await nextTick()
+  const btn = alertsRegion.value?.querySelector<HTMLElement>('[data-test="oauth-signin-login-btn"]')
+  btn?.scrollIntoView?.({ block: 'center' })
+  btn?.focus?.({ preventScroll: true })
+}
+
+// triggerOAuth starts the login. signInUrl is the URL the sign-in panel
+// showed; nothing else may confirm a server's own sign-in page.
+async function triggerOAuth(signInUrl?: string) {
   if (!server.value) return
 
   actionLoading.value = true
   try {
-    const result = await serversStore.triggerOAuthLogin(server.value.name)
+    const result = await serversStore.triggerOAuthLogin(server.value.name, signInUrl)
     systemStore.addToast({
       type: result.browser_opened ? 'info' : 'warning',
       title: result.browser_opened ? 'Sign-in opened' : 'Open the sign-in page',

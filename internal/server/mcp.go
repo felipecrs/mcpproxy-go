@@ -5599,11 +5599,13 @@ func (p *MCPProxyServer) handleListUpstreams(ctx context.Context) (*mcp.CallTool
 				hs.Summary = scrubUpstreamText(hs.Summary)
 				hs.Detail = scrubUpstreamText(hs.Detail)
 			}
+			out := &hs
 			if scopedCaller {
 				hs.Summary = logs.RedactContainerMentions(hs.Summary)
 				hs.Detail = logs.RedactContainerMentions(hs.Detail)
+				out = health.ForScopedCaller(out)
 			}
-			serverMap["health"] = &hs
+			serverMap["health"] = out
 		} else {
 			// During startup (or in a standalone proxy) no runtime snapshot may
 			// exist yet. Preserve the conservative connection-based fallback.
