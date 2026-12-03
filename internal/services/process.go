@@ -40,6 +40,68 @@ type process struct {
 // stdio servers start, so a GUI-launched mcpproxy finds docker, kubectl, ...)
 // with the same filtered environment plus the service's own env.
 func (s *Supervisor) start(ctx context.Context, svc config.ServiceConfig, out *ring) (*process, error) {
+	env, err := s.environment(ctx, svc)
+	if err != nil {
+		return nil, err
+	}
+	p := &process{env: env}
+	command, args := svc.Command, svc.Args
+	if svc.Image != "" {
+		if s.opts.DataDir == "" {
+			return nil, errors.New("a container service needs mcpproxy's data directory")
+		}
+		command = "docker"
+	}
+	if svc.Image != "" || isDockerRun(command, args) && s.opts.DataDir != "" {
+		p.docker = command
+		if filepath.Base(command) == "docker" {
+			// mcpproxy's own PATH may lack docker (a GUI launch on macOS).
+			if path, err := shellwrap.ResolveDockerPath(s.log); err == nil {
+				p.docker = path
+			}
+		}
+		// Absolute: docker resolves a relative --cidfile against its own working
+		// directory, which a docker CLI wrapper (WSL) does not share with us.
+		cidFile, err := filepath.Abs(filepath.Join(s.opts.DataDir, "services", svc.Name+".cid"))
+		if err != nil {
+			return nil, err
+		}
+		p.cidFile = cidFile
+		if err := os.MkdirAll(filepath.Dir(p.cidFile), 0o700); err != nil {
+			return nil, err
+		}
+		// A container left by an earlier run (mcpproxy was killed) would
+		// hold the name and ports: remove it before starting a new one.
+		removeContainer(ctx, p, s.log)
+		if svc.Image != "" {
+			args = imageRunArgs(svc, startIntervalSupported(ctx, p))
+		}
+		args = append([]string{"run", "--cidfile", p.cidFile}, args[1:]...)
+	}
+
+	var cmd *exec.Cmd
+	if svc.Image != "" {
+		// docker itself, not through the user's shell (a .cmd docker shim on
+		// Windows still goes through cmd.exe, as Go runs batch files).
+		cmd = exec.Command(p.docker, args...)
+	} else {
+		shell, shellArgs := shellwrap.WrapWithUserShell(s.log, command, args)
+		cmd = exec.Command(shell, shellArgs...)
+		shellwrap.UseVerbatimCmdLine(cmd)
+	}
+	cmd.Env = p.env
+	cmd.Dir = svc.WorkingDir
+
+	h, err := launcher.Spawn(ctx, &launcher.Spec{Cmd: cmd, LogSink: out, Name: "service " + svc.Name}, s.log)
+	if err != nil {
+		return nil, err
+	}
+	p.handle = h
+	return p, nil
+}
+
+// environment is the filtered environment services run with, plus svc's env.
+func (s *Supervisor) environment(ctx context.Context, svc config.ServiceConfig) ([]string, error) {
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
@@ -65,67 +127,17 @@ func (s *Supervisor) start(ctx context.Context, svc config.ServiceConfig, out *r
 		custom[k] = v
 	}
 	envCfg.CustomVars = custom
-
-	p := &process{env: secureenv.NewManager(envCfg).BuildSecureEnvironment()}
-	command, args := svc.Command, svc.Args
-	if svc.Image != "" {
-		command, args = "docker", imageRunArgs(svc)
-	}
-	if isDockerRun(command, args) && s.opts.DataDir != "" {
-		p.docker = command
-		if filepath.Base(command) == "docker" {
-			// mcpproxy's own PATH may lack docker (a GUI launch on macOS).
-			if path, err := shellwrap.ResolveDockerPath(s.log); err == nil {
-				p.docker = path
-			}
-		}
-		// Absolute: docker resolves a relative --cidfile against its own working
-		// directory, which a docker CLI wrapper (WSL) does not share with us.
-		cidFile, err := filepath.Abs(filepath.Join(s.opts.DataDir, "services", svc.Name+".cid"))
-		if err != nil {
-			return nil, err
-		}
-		p.cidFile = cidFile
-		if err := os.MkdirAll(filepath.Dir(p.cidFile), 0o700); err != nil {
-			return nil, err
-		}
-		// A container left by an earlier run (mcpproxy was killed) would
-		// hold the name and ports: remove it before starting a new one.
-		removeContainer(ctx, p, s.log)
-		args = append([]string{"run", "--cidfile", p.cidFile}, args[1:]...)
-	}
-
-	var cmd *exec.Cmd
-	if svc.Image != "" {
-		if p.cidFile == "" {
-			return nil, errors.New("a container service needs mcpproxy's data directory")
-		}
-		// docker itself, not through a shell: nothing to quote in a health command.
-		cmd = exec.Command(p.docker, args...)
-	} else {
-		shell, shellArgs := shellwrap.WrapWithUserShell(s.log, command, args)
-		cmd = exec.Command(shell, shellArgs...)
-		shellwrap.UseVerbatimCmdLine(cmd)
-	}
-	cmd.Env = p.env
-	cmd.Dir = svc.WorkingDir
-
-	h, err := launcher.Spawn(ctx, &launcher.Spec{Cmd: cmd, LogSink: out, Name: "service " + svc.Name}, s.log)
-	if err != nil {
-		return nil, err
-	}
-	p.handle = h
-	return p, nil
+	return secureenv.NewManager(envCfg).BuildSecureEnvironment(), nil
 }
 
 // imageRunArgs is the docker command line of an image service. Env values stay
 // out of it: `-e KEY` takes them from docker's own environment.
-func imageRunArgs(svc config.ServiceConfig) []string {
-	args := []string{
-		"run", "--rm", "--label", "com.mcpproxy.service=" + svc.Name,
+func imageRunArgs(svc config.ServiceConfig, startInterval bool) []string {
+	args := []string{"run", "--rm", "--label", "com.mcpproxy.service=" + svc.Name, "--health-start-period", "10m"}
+	if startInterval {
 		// Check every second while starting, whatever interval the image's own
-		// health check has (Docker 25+). Without a health check it does nothing.
-		"--health-start-period", "10m", "--health-start-interval", "1s",
+		// health check has. Without a health check it does nothing.
+		args = append(args, "--health-start-interval", "1s")
 	}
 	if svc.HealthCmd != "" {
 		args = append(args, "--health-cmd", svc.HealthCmd)
@@ -142,6 +154,31 @@ func imageRunArgs(svc config.ServiceConfig) []string {
 		args = append(args, "-e", k)
 	}
 	return append(append(args, svc.Image), svc.Args...)
+}
+
+// startIntervalSupported reports whether p's docker client and daemon both
+// speak API 1.44 (Docker 25), which added --health-start-interval: an older
+// one refuses the whole `docker run` with it.
+func startIntervalSupported(ctx context.Context, p *process) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := dockerCmd(ctx, p, "version", "--format", "{{.Client.APIVersion}} {{.Server.APIVersion}}").Output()
+	if err != nil {
+		return false
+	}
+	versions := strings.Fields(string(out))
+	return len(versions) == 2 && apiAtLeast(versions[0], 1, 44) && apiAtLeast(versions[1], 1, 44)
+}
+
+// apiAtLeast reports whether the Docker API version v ("1.44") is major.minor or later.
+func apiAtLeast(v string, major, minor int) bool {
+	maj, min, ok := strings.Cut(v, ".")
+	a, errA := strconv.Atoi(maj)
+	b, errB := strconv.Atoi(min)
+	if !ok || errA != nil || errB != nil {
+		return false
+	}
+	return a > major || a == major && b >= minor
 }
 
 // isDockerRun reports whether command and args are `docker run ...` or
@@ -214,14 +251,18 @@ func readyCheck(svc config.ServiceConfig, p *process) func(context.Context) bool
 	if svc.Image == "" {
 		return nil
 	}
-	addr := ""
+	addr := readyAddr(svc)
+	return func(ctx context.Context) bool { return containerReady(ctx, p, addr) }
+}
+
+// readyAddr is where to reach svc's first published tcp port, "" for none.
+func readyAddr(svc config.ServiceConfig) string {
 	for _, spec := range svc.Ports {
 		if port, err := config.ParseServicePort(spec); err == nil && port.Proto == "tcp" {
-			addr = net.JoinHostPort(reachableIP(port.HostIP), strconv.Itoa(port.HostPort))
-			break
+			return net.JoinHostPort(reachableIP(port.HostIP), strconv.Itoa(port.HostPort))
 		}
 	}
-	return func(ctx context.Context) bool { return containerReady(ctx, p, addr) }
+	return ""
 }
 
 // reachableIP is where to reach a port published on ip: a wildcard address
