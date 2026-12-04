@@ -1323,7 +1323,9 @@ func pluralAttempts(n int) string {
 // URL sign-in (the URL itself is HealthStatus.SignInURL, kept out of this
 // free text so the message cannot pose as it).
 func signInDetail(input HealthCalculatorInput) string {
-	if msg := strings.TrimSpace(input.SignInMessage); input.SignInURL != "" && msg != "" {
+	// The message goes with the URL: only where withSignInURL attaches it,
+	// so ForScopedCaller, which keys on the URL, also drops the message.
+	if msg := strings.TrimSpace(input.SignInMessage); msg != "" && input.SignInURL != "" && input.Connected && !input.CallTimeOAuthRequired {
 		return msg
 	}
 	return genericSignInDetail
