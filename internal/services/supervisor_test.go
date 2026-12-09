@@ -42,8 +42,123 @@ func TestMain(m *testing.M) {
 	case "exit":
 		fmt.Println("going away")
 		os.Exit(3)
+	case "inspect": // a docker that answers `docker inspect` with SERVICES_TEST_INSPECT
+		fmt.Println(os.Getenv("SERVICES_TEST_INSPECT"))
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func TestImageRunArgs(t *testing.T) {
+	svc := config.ServiceConfig{
+		Name: "qdrant", Image: "docker.io/qdrant/qdrant:latest", Args: []string{"./entrypoint.sh", "--debug"},
+		Ports: []string{"6333", "0.0.0.0:6334:6334"}, Volumes: []string{"qdrant:/qdrant/storage"},
+		Env: map[string]string{"TOKEN": "secret", "A": "1"}, HealthCmd: "curl -f localhost:6333",
+	}
+	got := imageRunArgs(svc, true)
+	want := []string{
+		"run", "--rm", "--label", "com.mcpproxy.service=qdrant",
+		"--health-start-period", "10m", "--health-start-interval", "1s",
+		"--health-cmd", "curl -f localhost:6333",
+		"-p", "127.0.0.1:6333:6333/tcp", "-p", "0.0.0.0:6334:6334/tcp",
+		"-v", "qdrant:/qdrant/storage",
+		"-e", "A", "-e", "TOKEN", // values stay out of the command line
+		"docker.io/qdrant/qdrant:latest", "./entrypoint.sh", "--debug",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("imageRunArgs =\n%q\nwant\n%q", got, want)
+	}
+	// Docker before 25 refuses the whole run with --health-start-interval.
+	if got := imageRunArgs(svc, false); slices.Contains(got, "--health-start-interval") || !slices.Contains(got, "--health-start-period") {
+		t.Errorf("imageRunArgs without the start interval = %q", got)
+	}
+}
+
+func TestAPIAtLeast(t *testing.T) {
+	for v, want := range map[string]bool{"1.44": true, "1.51": true, "2.0": true, "1.43": false, "1.9": false, "": false, "1": false, "x.44": false} {
+		if got := apiAtLeast(v, 1, 44); got != want {
+			t.Errorf("apiAtLeast(%q, 1, 44) = %v, want %v", v, got, want)
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The test binary stands in for docker: `version` prints "<client> <server>".
+	for out, want := range map[string]bool{"1.44 1.51": true, "1.43 1.51": false, "1.51 1.43": false, "1.51": false} {
+		p := &process{docker: exe, env: append(os.Environ(), "SERVICES_TEST_HELPER=inspect", "SERVICES_TEST_INSPECT="+out)}
+		if got := startIntervalSupported(context.Background(), p); got != want {
+			t.Errorf("startIntervalSupported with docker version %q = %v, want %v", out, got, want)
+		}
+	}
+}
+
+// TestReadyAddr: the first tcp port, reached on loopback when published on a wildcard.
+func TestReadyAddr(t *testing.T) {
+	for ports, want := range map[string]string{
+		"":                    "",
+		"53/udp":              "",
+		"53/udp,8080:80":      "127.0.0.1:8080",
+		"0.0.0.0:6333:6333":   "127.0.0.1:6333",
+		"[::]:6333:6333,9000": "[::1]:6333",
+	} {
+		if got := readyAddr(config.ServiceConfig{Ports: strings.Split(ports, ",")}); got != want {
+			t.Errorf("readyAddr(%q) = %q, want %q", ports, got, want)
+		}
+	}
+}
+
+// TestContainerReady: a container is ready once running and healthy; with no
+// health check, once its port holds a connection (or at once without a port).
+func TestContainerReady(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cidFile := filepath.Join(t.TempDir(), "x.cid")
+	ctx := context.Background()
+	check := func(inspect, addr string) bool {
+		p := &process{docker: exe, cidFile: cidFile, env: append(os.Environ(), "SERVICES_TEST_HELPER=inspect", "SERVICES_TEST_INSPECT="+inspect)}
+		return containerReady(ctx, p, addr)
+	}
+	if check("true healthy", "") {
+		t.Fatal("ready before docker wrote the container id")
+	}
+	if err := os.WriteFile(cidFile, []byte("abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	closed := freeAddr(t)
+	open := freeAddr(t)
+	l, err := net.Listen("tcp", open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, c); _ = c.Close() }()
+		}
+	}()
+	for _, c := range []struct {
+		inspect, addr string
+		want          bool
+	}{
+		{"true healthy", closed, true}, // the health check wins over the port
+		{"true starting", open, false},
+		{"true unhealthy", open, false},
+		{"false ", open, false}, // not running yet
+		{"true ", open, true},
+		{"true ", closed, false},
+		{"true ", "", true},
+	} {
+		if got := check(c.inspect, c.addr); got != c.want {
+			t.Errorf("inspect %q, port %s: ready = %v, want %v", c.inspect, c.addr, got, c.want)
+		}
+	}
 }
 
 func freeAddr(t *testing.T) string {

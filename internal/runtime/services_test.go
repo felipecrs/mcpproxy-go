@@ -74,6 +74,32 @@ func TestServicesService_DependsOnGatesServers(t *testing.T) {
 	assert.ErrorAs(t, ss.Delete(ctx, a, "helper"), &missing)
 }
 
+// EnsureServices adds what is missing, keeps what a user already runs when it
+// starts the same process, and refuses a different one: no partial write.
+func TestEnsureServices(t *testing.T) {
+	off := false
+	cfg := &config.Config{Services: []config.ServiceConfig{{Name: "kept", Command: "x", Enabled: &off}}}
+
+	require.NoError(t, EnsureServices(cfg, []config.ServiceConfig{
+		{Name: "kept", Command: "x"},
+		{Name: "added", Command: "y", Args: []string{"--flag"}},
+	}))
+	require.Len(t, cfg.Services, 2)
+	assert.Equal(t, &off, cfg.Services[0].Enabled, "an existing service keeps the user's enabled")
+	assert.Equal(t, []string{"--flag"}, cfg.Services[1].Args)
+
+	var conflict *ServiceConflictError
+	before := len(cfg.Services)
+	err := EnsureServices(cfg, []config.ServiceConfig{{Name: "kept", Command: "other"}})
+	require.ErrorAs(t, err, &conflict)
+	assert.Equal(t, "kept", conflict.Name)
+	assert.Len(t, cfg.Services, before, "a refused call adds nothing")
+
+	err = EnsureServices(cfg, []config.ServiceConfig{{Name: "KEPT", Command: "x"}})
+	require.ErrorAs(t, err, &conflict, "names are unique ignoring case")
+	assert.Equal(t, "KEPT", conflict.Name)
+}
+
 func drain(ch chan Event) {
 	for {
 		select {

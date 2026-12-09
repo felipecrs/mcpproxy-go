@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -29,6 +30,14 @@ type ServiceView struct {
 type ServiceNotFoundError struct{ Name string }
 
 func (e *ServiceNotFoundError) Error() string { return fmt.Sprintf("service %q not found", e.Name) }
+
+// ServiceConflictError is returned by EnsureServices when a service of that name
+// exists and starts a different process.
+type ServiceConflictError struct{ Name string }
+
+func (e *ServiceConflictError) Error() string {
+	return fmt.Sprintf("a different service named %q already exists", e.Name)
+}
 
 // ServiceExistsError is returned when creating a service whose name is taken.
 type ServiceExistsError struct{ Name string }
@@ -210,6 +219,31 @@ func (s *ServicesService) Create(ctx context.Context, a Actor, svc config.Servic
 	return s.Get(svc.Name)
 }
 
+// EnsureServices adds each of svcs that cfg lacks. A service that already
+// exists is kept as it is when it starts the same process (its enabled,
+// always_on and depends_on stay the user's), and refused with
+// *ServiceConflictError when it does not, or when only its name's case differs
+// (names are unique ignoring case); nothing is added then. It runs on the
+// working copy of a config commit, so the services and the server that needs
+// them are written together or not at all.
+func EnsureServices(cfg *config.Config, svcs []config.ServiceConfig) error {
+	var add []config.ServiceConfig
+	for _, svc := range svcs {
+		i := slices.IndexFunc(cfg.Services, func(cur config.ServiceConfig) bool { return strings.EqualFold(cur.Name, svc.Name) })
+		switch {
+		case i < 0:
+			add = append(add, svc)
+		case cfg.Services[i].Name != svc.Name || !services.SameProcess(cfg.Services[i], svc):
+			return &ServiceConflictError{Name: svc.Name}
+		}
+	}
+	cfg.Services = append(cfg.Services, add...)
+	if errs := cfg.ValidateServices(); len(errs) > 0 {
+		return &ValidationError{Field: errs[0].Field, Message: errs[0].Error()}
+	}
+	return nil
+}
+
 // Update replaces the named service. svc.Name must be name: a service is
 // renamed by deleting and adding it.
 func (s *ServicesService) Update(ctx context.Context, a Actor, name string, svc config.ServiceConfig) (*ServiceView, error) {
@@ -244,6 +278,15 @@ func (s *ServicesService) Delete(ctx context.Context, a Actor, name string) erro
 		d.Services = slices.Delete(slices.Clone(d.Services), i, i+1)
 		return nil
 	})
+}
+
+// InspectImage reads an image's exposed ports and health check for a service
+// form, without pulling it.
+func (s *ServicesService) InspectImage(ctx context.Context, image string) (*services.ImageInfo, error) {
+	if s.rt.services == nil {
+		return nil, errors.New("services are not running")
+	}
+	return s.rt.services.InspectImage(ctx, image)
 }
 
 // Restart stops and starts a running service now.
