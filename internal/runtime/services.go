@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -29,6 +30,14 @@ type ServiceView struct {
 type ServiceNotFoundError struct{ Name string }
 
 func (e *ServiceNotFoundError) Error() string { return fmt.Sprintf("service %q not found", e.Name) }
+
+// ServiceConflictError is returned by Ensure when a service of that name
+// exists and starts a different process.
+type ServiceConflictError struct{ Name string }
+
+func (e *ServiceConflictError) Error() string {
+	return fmt.Sprintf("a different service named %q already exists", e.Name)
+}
 
 // ServiceExistsError is returned when creating a service whose name is taken.
 type ServiceExistsError struct{ Name string }
@@ -210,6 +219,60 @@ func (s *ServicesService) Create(ctx context.Context, a Actor, svc config.Servic
 	return s.Get(svc.Name)
 }
 
+// Ensure adds each of svcs that is missing, in one config write. A service
+// that already exists is kept as it is when it starts the same process (its
+// enabled, always_on and depends_on stay the user's), and refused with
+// *ServiceConflictError when it does not, or when only its name's case
+// differs (names are unique ignoring case); then nothing is written. It returns
+// the names it added, so a caller whose next step fails can take them back.
+func (s *ServicesService) Ensure(ctx context.Context, a Actor, svcs []config.ServiceConfig) ([]string, error) {
+	missing := func(d *config.Config) ([]config.ServiceConfig, error) {
+		var out []config.ServiceConfig
+		for _, svc := range svcs {
+			i := slices.IndexFunc(d.Services, func(cur config.ServiceConfig) bool { return strings.EqualFold(cur.Name, svc.Name) })
+			switch {
+			case i < 0:
+				out = append(out, svc)
+			case d.Services[i].Name != svc.Name || !services.SameProcess(d.Services[i], svc):
+				return nil, &ServiceConflictError{Name: svc.Name}
+			}
+		}
+		return out, nil
+	}
+	if cfg := s.rt.Config(); cfg != nil {
+		if add, err := missing(cfg); err != nil || len(add) == 0 {
+			return nil, err // all present already: no config write
+		}
+	}
+	var added []string
+	err := s.mutate(ctx, a, func(d *config.Config) error {
+		add, err := missing(d)
+		d.Services = append(d.Services, add...)
+		added = added[:0]
+		for _, svc := range add {
+			added = append(added, svc.Name)
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return added, nil
+}
+
+// Retract takes back services that Ensure added when the step after it failed.
+// A service that a server or another service depends on by now stays: it is
+// checked inside the same config write, so a concurrent add that reused the
+// service cannot lose it.
+func (s *ServicesService) Retract(ctx context.Context, a Actor, names []string) error {
+	return s.mutate(ctx, a, func(d *config.Config) error {
+		d.Services = slices.DeleteFunc(slices.Clone(d.Services), func(svc config.ServiceConfig) bool {
+			return slices.Contains(names, svc.Name) && len(dependents(d, svc.Name)) == 0 && len(neededBy(d, svc.Name)) == 0
+		})
+		return nil
+	})
+}
+
 // Update replaces the named service. svc.Name must be name: a service is
 // renamed by deleting and adding it.
 func (s *ServicesService) Update(ctx context.Context, a Actor, name string, svc config.ServiceConfig) (*ServiceView, error) {
@@ -244,6 +307,15 @@ func (s *ServicesService) Delete(ctx context.Context, a Actor, name string) erro
 		d.Services = slices.Delete(slices.Clone(d.Services), i, i+1)
 		return nil
 	})
+}
+
+// InspectImage reads an image's exposed ports and health check for a service
+// form, without pulling it.
+func (s *ServicesService) InspectImage(ctx context.Context, image string) (*services.ImageInfo, error) {
+	if s.rt.services == nil {
+		return nil, errors.New("services are not running")
+	}
+	return s.rt.services.InspectImage(ctx, image)
 }
 
 // Restart stops and starts a running service now.

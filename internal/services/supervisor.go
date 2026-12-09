@@ -141,7 +141,7 @@ func (s *Supervisor) Apply(cfg *config.Config) {
 		}
 		keep[svc.Name] = true
 		r := s.runners[svc.Name]
-		if r != nil && sameProcess(r.spec, svc) {
+		if r != nil && SameProcess(r.spec, svc) {
 			r.spec = svc
 			continue
 		}
@@ -216,11 +216,12 @@ func wantedServices(cfg *config.Config) map[string]bool {
 	return wanted
 }
 
-// sameProcess reports whether a and b start the same process, so a running
+// SameProcess reports whether a and b start the same process, so a running
 // service is not restarted for an edit of enabled or always_on.
-func sameProcess(a, b config.ServiceConfig) bool {
+func SameProcess(a, b config.ServiceConfig) bool {
 	return a.Command == b.Command && slices.Equal(a.Args, b.Args) && maps.Equal(a.Env, b.Env) &&
-		a.WorkingDir == b.WorkingDir && a.ReadyURL == b.ReadyURL
+		a.WorkingDir == b.WorkingDir && a.ReadyURL == b.ReadyURL && a.Image == b.Image &&
+		slices.Equal(a.Ports, b.Ports) && slices.Equal(a.Volumes, b.Volumes) && a.HealthCmd == b.HealthCmd
 }
 
 // startLocked starts a runner for svc. A previous runner (prev) is stopped
@@ -273,7 +274,7 @@ func (s *Supervisor) startLocked(svc config.ServiceConfig, prev *runner) {
 // exit, back off, start again.
 func (s *Supervisor) run(ctx context.Context, r *runner) {
 	defer close(r.done)
-	// Apply only ever changes enabled or always_on of a live runner (sameProcess), so the
+	// Apply only ever changes enabled or always_on of a live runner (SameProcess), so the
 	// fields that start the process are read once.
 	s.mu.Lock()
 	spec, out := r.spec, s.logs[r.spec.Name]
@@ -289,7 +290,7 @@ func (s *Supervisor) run(ctx context.Context, r *runner) {
 		if err == nil {
 			now := time.Now()
 			s.setState(r, func(st *Status) { st.PID = p.handle.Pid(); st.StartedAt = &now; st.ReadyAt = nil })
-			err = s.supervise(ctx, r, p, spec.ReadyURL)
+			err = s.supervise(ctx, r, p, readyCheck(spec, p))
 			if ctx.Err() != nil {
 				return
 			}
@@ -382,12 +383,12 @@ func (s *Supervisor) broadcastLocked() {
 // supervise waits for p to become ready and then to exit. It returns why the
 // process is gone; when ctx is cancelled or a restart is asked for it stops
 // the process first.
-func (s *Supervisor) supervise(ctx context.Context, r *runner, p *process, readyURL string) error {
+func (s *Supervisor) supervise(ctx context.Context, r *runner, p *process, check func(context.Context) bool) error {
 	ready := make(chan struct{})
 	probeCtx, stopProbe := context.WithCancel(ctx)
 	defer stopProbe()
 	go func() {
-		if waitReady(probeCtx, readyURL, p.handle.Done()) {
+		if waitReady(probeCtx, check, p.handle.Done()) {
 			close(ready)
 		}
 	}()
@@ -577,6 +578,8 @@ func (s *Supervisor) waitDepthLocked(name string, depth int) *types.ServiceWait 
 		detail := "the service is starting"
 		if svc.ReadyURL != "" {
 			detail = "waiting for " + svc.ReadyURL + " to answer"
+		} else if svc.Image != "" {
+			detail = "waiting for the container to be ready"
 		}
 		// No time limit on readiness (a first image pull can take minutes),
 		// but a long wait is reported as a problem: often a wrong ready_url.

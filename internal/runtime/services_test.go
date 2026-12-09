@@ -74,6 +74,78 @@ func TestServicesService_DependsOnGatesServers(t *testing.T) {
 	assert.ErrorAs(t, ss.Delete(ctx, a, "helper"), &missing)
 }
 
+// Ensure adds what is missing, keeps an identical service as the user left
+// it, and refuses a different one without writing anything.
+func TestServicesService_Ensure(t *testing.T) {
+	rt := newFunnelRuntime(t)
+	ss := rt.ServicesService()
+	ctx, a := context.Background(), funnelActor()
+	off := false
+
+	_, err := ss.Create(ctx, a, config.ServiceConfig{Name: "kept", Command: "x", Enabled: &off})
+	require.NoError(t, err)
+	names, err := ss.Ensure(ctx, a, []config.ServiceConfig{
+		{Name: "kept", Command: "x"},
+		{Name: "added", Command: "y", Args: []string{"--flag"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"added"}, names, "Ensure names only what it wrote")
+	kept, err := ss.Get("kept")
+	require.NoError(t, err)
+	assert.False(t, kept.Enabled, "an existing service keeps the user's enabled")
+	added, err := ss.Get("added")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"--flag"}, added.Args)
+
+	var conflict *ServiceConflictError
+	names, err = ss.Ensure(ctx, a, []config.ServiceConfig{
+		{Name: "new", Command: "z"},
+		{Name: "kept", Command: "other"},
+	})
+	require.ErrorAs(t, err, &conflict)
+	assert.Empty(t, names)
+	assert.Equal(t, "kept", conflict.Name)
+	_, err = ss.Get("new")
+	var missing *ServiceNotFoundError
+	assert.ErrorAs(t, err, &missing, "a refused Ensure writes nothing")
+
+	_, err = ss.Ensure(ctx, a, []config.ServiceConfig{{Name: "KEPT", Command: "x"}})
+	require.ErrorAs(t, err, &conflict, "names are unique ignoring case")
+	assert.Equal(t, "KEPT", conflict.Name)
+}
+
+// Retract takes back only what nothing depends on: a server or another service
+// that uses a service keeps it, and a name that is not listed is left alone.
+func TestServicesService_Retract(t *testing.T) {
+	rt := newFunnelRuntime(t)
+	ss := rt.ServicesService()
+	ctx, a := context.Background(), funnelActor()
+
+	_, err := ss.Ensure(ctx, a, []config.ServiceConfig{
+		{Name: "free", Command: "x"},
+		{Name: "used-by-server", Command: "x"},
+		{Name: "used-by-service", Command: "x"},
+		{Name: "needs-it", Command: "x", DependsOn: []string{"used-by-service"}},
+		{Name: "unlisted", Command: "x"},
+	})
+	require.NoError(t, err)
+	_, _, err = rt.MutateConfig(ctx, a, func(d *config.Config) (ChangeHint, error) {
+		d.Servers = append(d.Servers, &config.ServerConfig{Name: "srv", Command: "true", Protocol: "stdio", DependsOn: []string{"used-by-server"}})
+		return ChangeHint{}, nil
+	}, TokenRewrite{})
+	require.NoError(t, err)
+
+	require.NoError(t, ss.Retract(ctx, a, []string{"free", "used-by-server", "used-by-service"}))
+	names := func() []string {
+		var out []string
+		for _, svc := range rt.Config().Services {
+			out = append(out, svc.Name)
+		}
+		return out
+	}
+	assert.ElementsMatch(t, []string{"used-by-server", "used-by-service", "needs-it", "unlisted"}, names())
+}
+
 func drain(ch chan Event) {
 	for {
 		select {
