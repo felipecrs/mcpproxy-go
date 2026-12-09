@@ -487,12 +487,9 @@ func atomicWriteFileMode(path string, data []byte, perm os.FileMode, exactMode b
 	suffix := hex.EncodeToString(randBytes)
 
 	// A config file kept in a dotfiles repository is often a symlink into it:
-	// replace the file it points to, not the link, when the link is ours.
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 && ownedByProcessUser(info) {
-		if target, err := filepath.EvalSymlinks(path); err == nil {
-			path = target
-		}
-	}
+	// replace the file it points to, not the link, when every link on the way
+	// is ours (see followOwnedSymlinks).
+	path = followOwnedSymlinks(path)
 
 	// Create temp file in same directory (required for atomic rename)
 	dir := filepath.Dir(path)
@@ -660,7 +657,7 @@ func writeConfigFile(cfg *Config, path string) error {
 // now: the file with only the changed settings patched in (see
 // renderConfigFile). When the file cannot be patched, or the patched file
 // would not load back to cfg, the file is rewritten from scratch (still only
-// non-default settings) after a copy of it is kept in <path>.bak.
+// non-default settings) after a copy of it is kept in <path>.rewritten.bak.
 func configFileBytes(cfg *Config, path string) (data, current []byte, err error) {
 	full, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -674,8 +671,8 @@ func configFileBytes(cfg *Config, path string) (data, current []byte, err error)
 		return patched, current, nil
 	}
 	if len(bytes.TrimSpace(current)) > 0 {
-		backup := path + ".bak"
-		if err := os.WriteFile(backup, current, 0o600); err != nil {
+		backup := path + ".rewritten.bak" // not .bak: deprecated.go keeps its own backup there
+		if err := atomicWriteFileMode(backup, current, 0o600, true, nil); err != nil {
 			return nil, nil, fmt.Errorf("failed to back up config file before rewriting it: %w", err)
 		}
 		emitLoadWarningVisible("the config file could not be edited in place (for example, it repeats a key), so it was rewritten without its comments; the old file is kept", "backup", backup)
@@ -1036,6 +1033,21 @@ func applyTLSEnvOverrides(cfg *Config) {
 	}
 	envOverride(b, cfg, FieldMCPOAuthEnabled, mcpOAuth != nil, derefBool(mcpOAuth))
 
+	// Spec 145: MCPPROXY_REMOTE_OAUTH_ENABLED (true|1 / false|0) and
+	// MCPPROXY_REMOTE_OAUTH_PUBLIC_ORIGIN, process-only like every override.
+	var remoteOn *bool
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvRemoteOAuthEnabled))) {
+	case trueValue, "1":
+		on := true
+		remoteOn = &on
+	case falseValue, "0":
+		off := false
+		remoteOn = &off
+	}
+	envOverride(b, cfg, FieldRemoteOAuthEnabled, remoteOn != nil, derefBool(remoteOn))
+	value = os.Getenv(EnvRemoteOAuthPublicOrigin)
+	envOverride(b, cfg, FieldRemoteOAuthPublicOrigin, value != "", value)
+
 	// Override trusted hosts for reverse-proxy deployments (GH #898).
 	// Comma-separated list of Host header values accepted on loopback listeners.
 	var hosts []string
@@ -1235,4 +1247,39 @@ func migrateFormerDefaultEnvVars(cfg *Config) {
 		return
 	}
 	cfg.Environment.AllowedSystemVars = secureenv.DefaultEnvConfig().AllowedSystemVars
+}
+
+// maxSymlinkHops bounds followOwnedSymlinks (the usual OS limit is 40).
+const maxSymlinkHops = 40
+
+// followOwnedSymlinks resolves path through a chain of symlinks, hop by hop,
+// and gives back the final target only when every link in the chain belongs to
+// the process user. A link someone else planted anywhere on the chain, a loop
+// or a dangling link returns path unchanged, so the write replaces the link
+// itself instead of landing somewhere the owner did not choose. On Windows
+// ownedByProcessUser is always true: creating a symlink there takes
+// administrator rights, so the owner is not a signal.
+func followOwnedSymlinks(path string) string {
+	cur := path
+	for range maxSymlinkHops {
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return path // dangling link
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return cur
+		}
+		if !ownedByProcessUser(info) {
+			return path
+		}
+		link, err := os.Readlink(cur)
+		if err != nil {
+			return path
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(cur), link)
+		}
+		cur = link
+	}
+	return path
 }

@@ -30,11 +30,11 @@ Most services are a container. Give the service an `image` instead of a `command
 }
 ```
 
-- `ports` publishes container ports on `127.0.0.1` only: `6333` publishes the container's 6333 as 6333, `8888:8080` its 8080 as 8888. To reach it from other machines, start the entry with an address (`0.0.0.0:8888:8080`).
+- `ports` publishes container ports on `127.0.0.1` only: `6333` publishes the container's 6333 as 6333, `8888:8080` its 8080 as 8888. To reach it from other machines, start the entry with an address (`0.0.0.0:8888:8080`). On Linux, Docker before 28 does not fully stop other hosts on your network from reaching a `127.0.0.1` publish, so do not rely on it to keep a service private there.
 - `volumes` keeps data across restarts: a Docker volume (`name:/path`) or a folder (`/host/path:/path`). The container itself is removed when it stops.
 - `env` is set inside the container. Its values stay out of the `docker run` command line, so `${keyring:NAME}` secrets don't show in a process list. The same `env` is also the environment of the `docker` command MCPProxy runs: a `DOCKER_HOST` set there picks the daemon (and is set in the container too), and a `HOME`, `PATH` or proxy variable there changes how docker itself runs.
 - `args` replaces the image's command.
-- **Ready** comes from the container itself, unless you set a `ready_url`. If the image declares a health check (a `HEALTHCHECK`), the service is ready once Docker reports it healthy. MCPProxy has Docker run that check every second while the container starts, whatever interval the image sets. Docker before 25 lacks that option, so there the image's own interval applies. Few images declare one, so you can give your own with `health_cmd`, run inside the container: `pg_isready -U postgres` for Postgres, `redis-cli ping` for Redis. It runs in the container's shell and its text is kept in the config and shown by `docker inspect`, so take a password from `env` (`redis-cli -a "$REDIS_PASSWORD" ping`) rather than writing it in. With neither, the service is ready once its first published port accepts a connection and keeps it open.
+- **Ready** comes from the container itself, unless you set a `ready_url`. If the image declares a health check (a `HEALTHCHECK`), the service is ready once Docker reports it healthy. MCPProxy has Docker run that check every second while the container starts, whatever interval the image sets. Docker before 25 lacks that option, so there the image's own interval applies. Few images declare one, so you can give your own with `health_cmd`, run inside the container: `pg_isready -h 127.0.0.1 -U postgres` for Postgres (the address keeps it from counting the init-time server that listens only on the socket), `redis-cli ping` for Redis. It runs in the container's shell and its text is kept in the config and shown by `docker inspect`, so take a password from `env` (for Redis, set `REDISCLI_AUTH` in `env`, which `redis-cli` reads, so the password is not in its arguments) rather than writing it in. With neither, the service is ready once its first published port accepts a connection and keeps it open.
 
 In the Web UI, **Add service** starts on this form. **Read image** fills in the ports the image exposes and says whether it has a health check, without pulling it. An image that is not pulled yet is read from its registry, which needs the docker buildx plugin.
 
@@ -80,6 +80,10 @@ Then add the service and the server that uses it to `mcp_config.json`:
 ```
 
 The container starts with MCPProxy, `searxng-search` connects once `/healthz` answers, and disabling `searxng-search` stops the container.
+
+This example needs Docker isolation off for `searxng-search`: with isolation on, `npx` runs in a container where `127.0.0.1:8888` is not the host.
+
+A `ready_url` with a query string is refused: the address shows in the services list and in server health. An `https://` `ready_url` on this machine (`127.0.0.1`, `::1`, `localhost`) is probed without verifying its certificate, so a self-signed service works and the status code decides. Anywhere else the certificate must verify; otherwise use `tcp://host:port`.
 
 ## Example: a port-forward to a database
 
@@ -135,16 +139,16 @@ A service can list other services in its own `depends_on`. It starts only once e
 | `health_cmd` | With `image`: a command run in the container that tells it is ready, in place of the image's own health check. |
 | `env` | Extra environment variables (with `image`, set in the container). Values may use `${env:NAME}` and `${keyring:NAME}`. A command service gets the same filtered environment as stdio servers, plus these. |
 | `working_dir` | Directory the command runs in. Not for `image`. |
-| `ready_url` | When the service counts as ready: `http://` or `https://` (any answer below 500), or `tcp://host:port` (the port accepts a connection and keeps it open, so a port Docker publishes before the program in the container listens doesn't count). Without it, a command service is ready as soon as the process starts, and an image service as [above](#running-a-container-image). It may not contain a user name or password, because server status shows it. |
+| `ready_url` | When the service counts as ready: `http://` or `https://` (any answer below 500), or `tcp://host:port` (the port accepts a connection and keeps it open, so a port Docker publishes before the program in the container listens doesn't count). Without it, a command service is ready as soon as the process starts, and an image service as [above](#running-a-container-image). It may not contain a user name, password or query string, because server status shows it. |
 | `enabled` | `false` stops the service and keeps its servers waiting. Default `true`. |
 | `always_on` | `true` keeps the service running while it is enabled, even when no enabled server depends on it. Default `false`. |
 | `depends_on` | Services that must be running before this one starts ([above](#services-that-need-other-services)). Editing it does not restart a running service. |
 
-On a server, `depends_on` lists service names. It is set like any other server field: in the file, on the server's page in the Web UI, with `PATCH /api/v1/servers/{name}` (`"depends_on": []` clears it), or with the `upstream_servers` tool (`depends_on_json`). Changing it reconnects the server.
+On a server, `depends_on` lists service names. It is set like any other server field: in the file, on the server's page in the Web UI, with `PATCH /api/v1/servers/{name}` (`"depends_on": []` clears it). The `upstream_servers` tool does not set it: an agent must not choose which of your services a server starts. Changing it reconnects the server.
 
 ## When a service runs
 
-- A service runs while it is enabled and at least one enabled server depends on it, or a service that runs depends on it. A quarantined server counts, so its tools can be inspected for review. When the last such server is disabled, deleted or stops depending on it, the service stops, and the Services page shows it as **Not needed**. Set `always_on` to keep it running anyway.
+- A service runs while it is enabled and at least one enabled server depends on it, or a service that runs depends on it. A quarantined server never counts: nothing runs on behalf of a server until it is approved, so an unapproved server cannot start a service. It stays held at the connect gate until then, which also means its tools cannot be inspected before approval; approving it starts the service. When the last such server is disabled, deleted or stops depending on it, the service stops, and the Services page shows it as **Not needed**. Set `always_on` to keep it running anyway.
 - A server whose `depends_on` names no service (a typo, or a service you deleted) does not connect, and its status says so. Add the service or remove the name.
 - A service that exits is restarted after 1 second, then 2, 4 and so on up to a minute. The wait goes back to 1 second once it has stayed up for a minute.
 - A service that takes more than a minute to become ready is reported as a problem on the servers that wait for it, with how long it has been waiting. It keeps trying: a first image pull can take that long. A wrong `ready_url` is the usual cause.

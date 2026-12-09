@@ -16,9 +16,10 @@ import (
 // is not an MCP server itself.
 //
 // A server names the services it needs in its depends_on. A service runs while
-// it is enabled and at least one enabled server depends on it (a quarantined
-// one counts, so its tools can be inspected), or a service that runs depends
-// on it, or always while enabled when AlwaysOn is set.
+// it is enabled and at least one enabled, admitted server depends on it (a
+// quarantined server starts nothing: nothing runs for a server nobody has
+// approved), or a service that runs depends on it, or always while enabled when
+// AlwaysOn is set.
 type ServiceConfig struct {
 	Name       string            `json:"name" mapstructure:"name"`                         // Unique service name
 	Command    string            `json:"command,omitempty" mapstructure:"command"`         // Program to run; it must stay in the foreground. Set this or Image
@@ -92,6 +93,12 @@ func (c *Config) ValidateServices() []ValidationError {
 		case s.Command != "" && s.Image != "":
 			add(field("image"), "set either command or image, not both")
 		case s.Image != "":
+			for k := range s.Env {
+				// `-e A=b` would put the value on docker's command line.
+				if k == "" || strings.ContainsAny(k, "=\x00") {
+					add(field("env"), "%q: a name must not be empty or contain '='", k)
+				}
+			}
 			if err := ValidateImageRef(s.Image); err != nil {
 				add(field("image"), "%v", err)
 			}
@@ -184,6 +191,9 @@ func validateReadyURL(raw string) error {
 	// The address shows in server health, which scoped callers can read.
 	if u.User != nil {
 		return fmt.Errorf("must not contain a user name or password")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("must not contain a query string (it would show in server health and the services list)")
 	}
 	switch u.Scheme {
 	case "http", "https":

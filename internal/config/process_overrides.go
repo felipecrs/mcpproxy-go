@@ -117,6 +117,17 @@ var (
 		Get:  func(c *Config) string { return loggingOf(c).LogDir },
 		Set:  func(c *Config, v string) { l := cowLogging(c); l.LogDir = v },
 	}
+	// Spec 145: remote mode switch and public origin (process-only env).
+	FieldRemoteOAuthEnabled = Field[bool]{
+		Name: "remote_oauth.enabled",
+		Get:  func(c *Config) bool { return remoteOAuthOf(c).Enabled },
+		Set:  func(c *Config, v bool) { r := cowRemoteOAuth(c); r.Enabled = v; dropEmptyRemoteOAuth(c) },
+	}
+	FieldRemoteOAuthPublicOrigin = Field[string]{
+		Name: "remote_oauth.public_origin",
+		Get:  func(c *Config) string { return remoteOAuthOf(c).PublicOrigin },
+		Set:  func(c *Config, v string) { r := cowRemoteOAuth(c); r.PublicOrigin = v; dropEmptyRemoteOAuth(c) },
+	}
 	FieldTLSEnabled = Field[bool]{
 		Name: "tls.enabled",
 		Get:  func(c *Config) bool { return tlsOf(c).Enabled },
@@ -199,6 +210,32 @@ func cowLogging(c *Config) *LogConfig {
 	l := loggingOf(c)
 	c.Logging = &l
 	return c.Logging
+}
+
+func remoteOAuthOf(c *Config) RemoteOAuthConfig {
+	if c.RemoteOAuth == nil {
+		return RemoteOAuthConfig{}
+	}
+	return *c.RemoteOAuth
+}
+
+func cowRemoteOAuth(c *Config) *RemoteOAuthConfig {
+	r := remoteOAuthOf(c)
+	if r.RedirectURIs != nil {
+		r.RedirectURIs = r.RedirectURIs[:len(r.RedirectURIs):len(r.RedirectURIs)]
+		r.RedirectURIs = append(r.RedirectURIs[:0:0], r.RedirectURIs...)
+	}
+	c.RemoteOAuth = &r
+	return c.RemoteOAuth
+}
+
+// dropEmptyRemoteOAuth removes a remote_oauth block left empty by restoring
+// an env override, so a file without the block is saved without it.
+func dropEmptyRemoteOAuth(c *Config) {
+	r := c.RemoteOAuth
+	if r != nil && !r.Enabled && r.PublicOrigin == "" && r.RedirectURIs == nil && r.ClientIPHeader == "" {
+		c.RemoteOAuth = nil
+	}
 }
 
 func tlsOf(c *Config) TLSConfig {
@@ -491,8 +528,9 @@ func ProcessOverrideFields() []string {
 // given effective config: a shallow copy in which every field that still
 // carries its process-only override is replaced by the value the file at path
 // holds now (or held when the override was applied, if the file cannot be read).
-// Fields that were edited since keep the edit. With no overrides recorded the
-// effective config is returned as is.
+// Fields that were edited since keep the edit. The deprecated features block
+// is never part of it (#2184). With nothing to change the effective config is
+// returned as is.
 //
 // The copy shares Servers, Registries and every nested block it does not touch
 // with effective; the ones it restores are copied first. Callers must not
@@ -596,11 +634,15 @@ func persistableConfigWithEdits(effective, mergeBase *Config, path string) (*Con
 	}
 
 	out := *effective
+	// The deprecated `features` block is never written: DefaultConfig still
+	// fills it in memory, and doctor tells the user to remove it (#2184).
+	dropsFeatures := out.Features != nil //nolint:staticcheck // SA1019: dropping the deprecated block is the point.
+	out.Features = nil                   //nolint:staticcheck // SA1019: see above.
 	if base != nil {
 		RestoreSecretFileDirsFromFile(&out, base)
 	}
 	if len(overrides) == 0 {
-		if base != nil && !SecretFileDirsEqual(effective.SecretFileDirs, out.SecretFileDirs) {
+		if dropsFeatures || (base != nil && !SecretFileDirsEqual(effective.SecretFileDirs, out.SecretFileDirs)) {
 			return &out, nil
 		}
 		return effective, nil
@@ -612,4 +654,32 @@ func persistableConfigWithEdits(effective, mergeBase *Config, path string) (*Con
 		o.restore(&out, base)
 	}
 	return &out, nil
+}
+
+// FileEditsRestoredFields reports whether the file bytes disk hold a setting
+// that PersistableConfig takes from the file instead of from snap, so a
+// comparison made through it cannot see the edit: secret_file_dirs, and a
+// field `serve` fills in by default (logging.log_dir) that the file now sets
+// to something other than snap carries. The config watcher uses it to avoid
+// skipping the reload of such a hand edit. Fields a flag or env var overrides
+// are not included: a reload would keep the process value anyway.
+func FileEditsRestoredFields(disk []byte, snap *Config) bool {
+	if snap == nil {
+		return false
+	}
+	cfg := DefaultConfig()
+	if err := loadConfigBytes(disk, cfg); err != nil {
+		return true // cannot compare: let the reload decide
+	}
+	if !SecretFileDirsEqual(cfg.SecretFileDirs, snap.SecretFileDirs) {
+		return true
+	}
+	processOverridesMu.RLock()
+	defer processOverridesMu.RUnlock()
+	for key, o := range processOverrides {
+		if key.source == OverrideSourceServeDefault && o.movedFrom(cfg) && o.movedBetween(cfg, snap) {
+			return true
+		}
+	}
+	return false
 }

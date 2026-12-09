@@ -869,6 +869,26 @@ func formatErrorSummary(lastError string) string {
 		return "Connection error"
 	}
 
+	// A launched command that exited quotes its own output after this marker
+	// (core.launcherExitError). The summary is the exit line alone: the output
+	// stays in detail, and its words must not pick a friendly message. The real
+	// error wraps that line ("failed to launch local upstream: launcher
+	// wait-for-url: the command exited (exit status 3) before http://... accepted
+	// connections"), so the summary starts at the exit and stops before the URL.
+	if i := strings.Index(lastError, "; its last output:"); i > 0 {
+		head := lastError[:i]
+		if j := strings.Index(head, "the command exited"); j >= 0 {
+			head = head[j:]
+		}
+		if j := strings.Index(head, " before "); j > 0 {
+			head = head[:j]
+		}
+		if len(head) > 50 {
+			head = stringutil.UTF8Prefix(head, 47) + "..."
+		}
+		return head
+	}
+
 	// Common error patterns to friendly messages.
 	// Order matters: more specific patterns must come before generic ones.
 	// For example, "no such host" must be checked before "dial tcp" since

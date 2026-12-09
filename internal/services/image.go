@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/smart-mcp-proxy/mcpproxy-go/internal/config"
-	"github.com/smart-mcp-proxy/mcpproxy-go/internal/shellwrap"
 )
 
 // ImageInfo is what a service form can fill in from a container image.
@@ -45,9 +44,13 @@ func (s *Supervisor) InspectImage(ctx context.Context, image string) (*ImageInfo
 	if err := config.ValidateImageRef(image); err != nil {
 		return nil, err
 	}
-	docker, err := shellwrap.ResolveDockerPath(s.log)
+	docker, err := resolveDocker(s.log)
 	if err != nil {
 		return nil, fmt.Errorf("docker not found: %w", err)
+	}
+	// The image name is the one argument that comes from the caller.
+	if err := refuseBatchShim(docker, []string{image}); err != nil {
+		return nil, err
 	}
 	env, err := s.environment(ctx, config.ServiceConfig{})
 	if err != nil {

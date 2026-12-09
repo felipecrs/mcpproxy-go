@@ -184,8 +184,10 @@ func (s *Supervisor) notifyAfterStop(r *runner) {
 
 // wantedServices reports, by name, which services of cfg should run: those
 // enabled and always on, or that an enabled server depends on, or that a
-// service that should run depends on. A quarantined server counts: its tools
-// are inspected for review through a connection that needs the service too.
+// service that should run depends on. A quarantined server never counts, not
+// even while it is exempted for inspection: until someone approves it, nothing
+// runs on its behalf. (It stays held at the connect gate meanwhile, so its
+// tools cannot be inspected before approval.)
 func wantedServices(cfg *config.Config) map[string]bool {
 	wanted := map[string]bool{}
 	var want func(name string)
@@ -205,7 +207,7 @@ func wantedServices(cfg *config.Config) map[string]bool {
 		}
 	}
 	for _, sc := range cfg.Servers {
-		if sc != nil && sc.Enabled {
+		if sc != nil && sc.Enabled && !sc.Quarantined {
 			for _, name := range sc.DependsOn {
 				want(name)
 			}
@@ -400,7 +402,7 @@ func (s *Supervisor) supervise(ctx context.Context, r *runner, p *process, check
 			return exitError(p.handle.Wait())
 		case <-r.restart:
 			// Starting before the stop, so its servers let go of the old process.
-			s.setState(r, func(st *Status) { st.State = StateStarting; st.ReadyAt = nil })
+			s.setState(r, func(st *Status) { st.State = StateStarting; st.StartedAt = nil; st.ReadyAt = nil })
 			s.stop(p)
 			return errRestartRequested
 		case <-ctx.Done():

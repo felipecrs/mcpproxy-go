@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -428,13 +429,13 @@ func (e *docEditor) insert(ptr string, depth int, v *hujson.Value) error {
 		i := len(c.Members) - 1 // a new member is always appended
 		c.Members[i].Name.BeforeExtra = layoutExtra(c.Members[i].Name.BeforeExtra, multiline, i == 0, lead)
 		c.Members[i].Value.BeforeExtra = hujson.Extra(" ")
-		if wasEmpty {
+		if wasEmpty && len(bytes.TrimSpace(c.AfterExtra)) == 0 { // else keep its comment
 			c.AfterExtra = hujson.Extra("\n" + strings.Repeat(e.unit, depth-1))
 		}
 	case *hujson.Array:
 		i, _ := strconv.Atoi(ptr[len(parentPtr)+1:])
 		c.Elements[i].BeforeExtra = layoutExtra(c.Elements[i].BeforeExtra, multiline, i == 0, lead)
-		if wasEmpty {
+		if wasEmpty && len(bytes.TrimSpace(c.AfterExtra)) == 0 { // else keep its comment
 			c.AfterExtra = hujson.Extra("\n" + strings.Repeat(e.unit, depth-1))
 		}
 	}
@@ -551,8 +552,11 @@ func escapePointer(name string) string { return pointerEscaper.Replace(name) }
 // FileSettingPaths returns the dotted path of every setting the config file
 // at path sets, at any object depth but not inside arrays ("listen",
 // "audit_log", "audit_log.enabled"), so a UI can tell a value the user chose
-// from a default, as VS Code's settings editor does. A missing or unreadable
-// file sets none.
+// from a default, as VS Code's settings editor does. Keys are reported under
+// the name the loader gives them: TOOLS_LIMIT (the decoder ignores case) and
+// the legacy "teams" alias are reported as "tools_limit" and "server_edition".
+// A key the config type does not know is reported as written. A missing or
+// unreadable file sets none.
 func FileSettingPaths(path string) []string {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -563,18 +567,48 @@ func FileSettingPaths(path string) []string {
 		return nil
 	}
 	var paths []string
-	var walk func(obj *hujson.Object, prefix string)
-	walk = func(obj *hujson.Object, prefix string) {
+	var walk func(obj *hujson.Object, prefix string, t reflect.Type)
+	walk = func(obj *hujson.Object, prefix string, t reflect.Type) {
 		for i := range obj.Members {
-			p := prefix + memberName(obj.Members[i])
+			name, ft := canonicalMember(t, memberName(obj.Members[i]), prefix == "")
+			p := prefix + name
 			paths = append(paths, p)
 			if child := asObject(&obj.Members[i].Value); child != nil {
-				walk(child, p+".")
+				walk(child, p+".", ft)
 			}
 		}
 	}
 	if obj := asObject(&doc); obj != nil {
-		walk(obj, "")
+		walk(obj, "", reflect.TypeOf(Config{}))
 	}
 	return paths
+}
+
+// canonicalMember maps a key as written in the file to the JSON name of the
+// struct field the decoder fills from it (case-insensitively) and returns that
+// field's type (pointers dereferenced; nil when it is not a struct). top is
+// true for the document's own keys, where the legacy "teams" alias applies.
+func canonicalMember(t reflect.Type, name string, top bool) (string, reflect.Type) {
+	if top && strings.EqualFold(name, "teams") {
+		name = "server_edition"
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return name, nil
+	}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if tag == "" || tag == "-" || !strings.EqualFold(tag, name) {
+			continue
+		}
+		ft := f.Type
+		for ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() != reflect.Struct {
+			ft = nil
+		}
+		return tag, ft
+	}
+	return name, nil
 }

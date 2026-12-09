@@ -590,46 +590,6 @@ evidence move to the new name. Tool-call history is purged with the old name.
 is taken or already referenced, or a wildcard rule matches the two names
 differently; `403` for agent tokens. See [Renaming a server](../features/server-rename.md).
 
-#### POST /api/v1/servers/{name}/rename
-
-Rename a server, keeping its approvals, quarantine state and OAuth login. Body:
-`{"new_name": "github"}`. One config commit renames the entry and rewrites every
-reference (profile server lists, allow/deny/classify rules, server-edition access
-grants, the `allowed_servers` of ownerless agent tokens); in the same storage
-transaction the server's approvals, tool hashes, baseline marker, skill reviews,
-OAuth tokens and DCR client (re-sealed when encrypted), integrity baseline and scan
-evidence move to the new name. Tool-call history is purged with the old name.
-
-```json
-{"success": true, "data": {"from": "gh", "to": "github",
-  "moved": {"tool_approvals": 2, "oauth_tokens": 1, "agent_token_scopes": 1},
-  "purged": {"server_identities": 1, "upstreams": 1}, "profiles": ["work"]}}
-```
-
-`404` unknown server; `400` missing or invalid `new_name`; `409` when the new name
-is taken or already referenced, or a wildcard rule matches the two names
-differently; `403` for agent tokens. See [Renaming a server](../features/server-rename.md).
-
-#### POST /api/v1/servers/{name}/rename
-
-Rename a server, keeping its approvals, quarantine state and OAuth login. Body:
-`{"new_name": "github"}`. One config commit renames the entry and rewrites every
-reference (profile server lists, allow/deny/classify rules, server-edition access
-grants, the `allowed_servers` of ownerless agent tokens); in the same storage
-transaction the server's approvals, tool hashes, baseline marker, skill reviews,
-OAuth tokens and DCR client (re-sealed when encrypted), integrity baseline and scan
-evidence move to the new name. Tool-call history is purged with the old name.
-
-```json
-{"success": true, "data": {"from": "gh", "to": "github",
-  "moved": {"tool_approvals": 2, "oauth_tokens": 1, "agent_token_scopes": 1},
-  "purged": {"server_identities": 1, "upstreams": 1}, "profiles": ["work"]}}
-```
-
-`404` unknown server; `400` missing or invalid `new_name`; `409` when the new name
-is taken or already referenced, or a wildcard rule matches the two names
-differently; `403` for agent tokens. See [Renaming a server](../features/server-rename.md).
-
 #### Removal and incarnation
 
 Removing a server (`DELETE /api/v1/servers/{id}`, MCP `upstream_servers remove`,
@@ -1482,7 +1442,7 @@ additive-compatible and gains two fields:
 | `exists` | bool | Config file present (metadata only). |
 | `connected` | bool | mcpproxy registered in the config. Authoritative **only** when `access_state == "accessible"`; `false`/unresolved in the overall listing. |
 | `access_state` | string | `"unknown"` in the overall listing (not content-checked); resolved to `"accessible"`, `"absent"`, `"malformed"`, or `"denied"` by an on-demand single-client read. |
-| `remediation` | string | Present only when `access_state == "denied"`; carries the actionable fix text (App Data toggle + `tccutil reset` command). |
+| `remediation` | string | Present only when `access_state == "denied"`; carries the actionable fix text: on macOS the App Data toggle + `tccutil reset` command; on other platforms a generic fix (file permissions for the account running mcpproxy, or another program holding the file). |
 | `proxy_url` | string | **This** instance's MCP endpoint. Config-derived (no file read), so it is present on the overall listing too. |
 | `registered_url` | string | The endpoint the client's existing entry actually points at, projected through the same sanitizer as a connect preview's `existing_entry_summary.endpoint`: **scheme, host and path only** — query (the `?apikey=` carrier), userinfo and fragment are dropped, and a value that is not an absolute URL is not echoed at all. Resolved only by an on-demand read. |
 | `endpoint_match` | string | How `registered_url` relates to `proxy_url`: `"this"` (the entry addresses this instance), `"other"` (it addresses a different one), `"unknown"` (the entry has no comparable endpoint, e.g. a stdio command). Empty when `connected` is false or nothing was read. |
@@ -1705,8 +1665,8 @@ Safety semantics:
 - Undo takes its **own safety backup** of the current file before restoring or
   deleting, returned as `backup_path` in the result
   (`action` = `restored` or `deleted`).
-- A macOS App-Data denial returns `403` + remediation, like the other
-  per-client routes.
+- A permission denial (on macOS, typically App Data) returns `403` +
+  remediation, like the other per-client routes.
 
 ##### macOS App Data privacy & Connect
 
@@ -1724,6 +1684,10 @@ tccutil reset SystemPolicyAppData com.smartmcpproxy.mcpproxy
 The overall `GET /api/v1/connect` listing never triggers this prompt (it is
 content-read-free); only the per-client routes above (status, preview,
 connect/disconnect, undo) can.
+
+On other platforms a permission denial is reported the same way (`denied`,
+`403`), with a generic remediation: make sure the account running mcpproxy can
+read and write the file and that no other program holds it open or locked.
 
 ### Clients (personal edition)
 
@@ -2100,6 +2064,46 @@ Errors (nothing is written for any of them):
 #### POST /api/v1/servers/{id}/skills/block and /unblock
 
 Administrator only. Set or clear the blocked mark. A blocked skill is never offered to an agent, and no refresh, content change or automatic approval clears the mark. Unblocking does not approve: a skill that is not approved stays unavailable. Body: `{"skills": ["hf-cli"], "expected_incarnation": 3}`; `expected_incarnation` is optional. Answer: `{"success": true, "data": {"changed": 1}}` with the number of skills whose mark changed. The same `400`, `403`, `404`, `409 skills_disabled` and `409 server_replaced` answers as approve apply.
+
+### Upstream instructions
+
+Spec 146. Administrator only: a scoped agent token gets `403` on every route and nothing is read. See [Server instructions are reviewed](../features/security-quarantine.md#server-instructions).
+
+#### GET /api/v1/servers/{id}/instructions
+
+```json
+{
+  "success": true,
+  "data": {
+    "server": "weather",
+    "incarnation": 7,
+    "status": "changed",
+    "record_status": "changed",
+    "blocked": false,
+    "approved": { "text": "…", "hash": "in1-…", "approved_at": "…", "approved_by": "baseline" },
+    "previous_approved": null,
+    "approved_history": [ { "text": "…", "hash": "in1-…", "approved_at": "…", "approved_by": "baseline" } ],
+    "current": { "text": "…", "hash": "in1-…", "bytes": 412 },
+    "unusable_reason": null,
+    "operator_review_required": false,
+    "scan": { "hash": "in1-…", "bundle_digest": "…", "verdict": "clean", "complete": true, "signals": [], "findings": [] },
+    "served_check": null,
+    "served": true
+  }
+}
+```
+
+`status` is `none|checking|pending|approved|changed|unusable|absent|blocked|off`; `served` says whether agents receive the approved copy now. `404` for an unknown server.
+
+#### POST /api/v1/servers/{id}/instructions/approve
+
+Body `{"expected_hash": "in1-…", "expected_incarnation": 7}` (`expected_hash` required). Checked in order: `409 server_replaced`; `422 instructions_unusable` (unusable, absent, none or off); `409 review_out_of_date` with `"stale": {"instructions": "changed"}` and `current_hash`. `200 {"status": "approved", "changed": true}`.
+
+#### POST /api/v1/servers/{id}/instructions/block · /unblock
+
+Optional body `{"expected_incarnation": 7}`. `200 {"status": "blocked"|"unblocked", "changed": bool}`, `409 server_replaced`.
+
+`POST /api/v1/servers/{id}/security/approve` accepts `expected_instructions_hash` (approved in the same commit, or the approval is refused whole with `409 review_out_of_date`, `stale.instructions: "changed"`; ignored while `upstream_instructions` is `off`) and answers `instructions_pending` and `instructions_off`. `GET /api/v1/servers` adds `instructions_status` for administrators. SSE `instructions.changed` (`{"server", "status"}`) and the `instructions_review` attention kind are administrator-only.
 
 ### Real-time Updates
 

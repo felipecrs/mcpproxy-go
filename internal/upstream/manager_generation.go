@@ -428,6 +428,9 @@ func (m *Manager) newWiredClientLocked(id string, cfg *config.ServerConfig, gen 
 	if m.skillsAnnouncedHook != nil {
 		client.SetSkillsAnnouncedHook(m.skillsAnnouncedHook)
 	}
+	if m.instructionsHook != nil {
+		client.SetInstructionsHook(m.instructionsHook)
+	}
 	if m.clientRequestObserver != nil {
 		client.SetClientRequestObserver(m.clientRequestObserver)
 	}
@@ -761,7 +764,8 @@ func (m *Manager) connectInstanceCtx(parent context.Context, name string, inst *
 		return nil
 	}
 	errStr := err.Error()
-	if strings.Contains(errStr, "OAuth") || strings.Contains(errStr, "oauth") || strings.Contains(errStr, "authorization required") {
+	// A launch error quotes the child's output, which can say "OAuth" too.
+	if !core.IsLaunchError(err) && (strings.Contains(errStr, "OAuth") || strings.Contains(errStr, "oauth") || strings.Contains(errStr, "authorization required")) {
 		m.logger.Info("Server requires OAuth authorization - connection will complete after OAuth login",
 			zap.String("id", name),
 			zap.String("name", serverName),

@@ -326,6 +326,14 @@
     "description": "Administrator tool to manage profiles and client bindings; every operation takes the REST argument names and returns the REST data (/api/v1/profiles, /clients, /access/explain, /access/suggest). Operations: list, get, create, update (full replace), delete, rename, classify, assign (one client to a profile, or bulk from_profile to to_profile), list_clients, effective_tools, explain, suggest (read-only: profile changes proposed from blocked calls). Writes are refused under read_only_mode or disable_management and by the binding guard (binding_bypassable_without_auth); errors carry the REST error body.",
     "inputSchema": {
       "properties": {
+        "allow_remote": {
+          "description": "create, update: true lets remote clients signed in through the tunnel be bound to the profile (off by default); omitted on update keeps the stored value.",
+          "type": "boolean"
+        },
+        "allow_remote_base": {
+          "description": "update: the allow_remote value this update expects to replace; required when allow_remote changes, a mismatch refuses the update (409 allow_remote_conflict).",
+          "type": "boolean"
+        },
         "anonymous": {
           "description": "explain: explain a caller with no credential.",
           "type": "boolean"
@@ -736,10 +744,6 @@
         },
         "command": {
           "description": "Command to run for stdio servers (e.g., 'uvx', 'python')",
-          "type": "string"
-        },
-        "depends_on_json": {
-          "description": "Services (config \"services\": helper processes mcpproxy runs) this server needs, as a JSON array of service names, e.g. [\"searxng\"]. The server connects only once they are ready. Patch: omit to leave unchanged, '[]' to clear. Used with add/update/patch.",
           "type": "string"
         },
         "enabled": {

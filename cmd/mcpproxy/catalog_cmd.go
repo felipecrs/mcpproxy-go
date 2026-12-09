@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -267,6 +268,25 @@ func catalogRef(source, id string) string {
 	return source + "/" + id
 }
 
+// isShellSafeCatalogRef reports whether ref can be printed as part of a
+// ready-to-paste shell command. The id comes from a registry, so an id with
+// shell metacharacters (spaces, quotes, $, ;, backticks, ...) keeps the
+// '<source>/<id>' placeholder in the search footer instead.
+func isShellSafeCatalogRef(ref string) bool {
+	if ref == "" {
+		return false
+	}
+	for _, r := range ref {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("._-/@:+", r):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // catalogSearch is daemon-first with an in-process fallback (mirrors
 // 'registry search'), so catalog discovery works whether or not a daemon is
 // running.
@@ -337,11 +357,13 @@ func catalogResultForConfig(cfg *config.Config, hit registries.CatalogHit) regis
 func catalogAddedFromConfig(cfg *config.Config) func(registries.CatalogHit) (bool, string) {
 	byRegistryAndTarget := make(map[string][]string)
 	byTargetOnly := make(map[string][]string)
+	dependsOn := make(map[string][]string)
 	if cfg != nil {
 		for _, s := range cfg.Servers {
 			if s == nil {
 				continue
 			}
+			dependsOn[s.Name] = s.DependsOn
 			target := catalogInstallTargetForConfigServer(s)
 			if s.SourceRegistryID == "" {
 				// Manual add: matches any source by install target alone.
@@ -356,9 +378,11 @@ func catalogAddedFromConfig(cfg *config.Config) func(registries.CatalogHit) (boo
 		}
 	}
 	return func(h registries.CatalogHit) (bool, string) {
-		target := registries.CatalogInstallTarget(registries.ToCatalogResult(h, false).Install)
+		res := registries.ToCatalogResult(h, false)
+		target := registries.CatalogInstallTarget(res.Install)
 		names := append([]string(nil), byRegistryAndTarget[h.Source+"\x00"+target]...)
 		names = append(names, byTargetOnly[target]...)
+		names = slices.DeleteFunc(names, func(n string) bool { return !registries.RecipeServicesMet(res, dependsOn[n]) })
 		if len(names) == 0 {
 			return false, ""
 		}
@@ -450,9 +474,21 @@ func printCatalogTable(formatter clioutput.OutputFormatter, results []registries
 	}
 	ref := "<source>/<id>"
 	if len(results) > 0 {
-		ref = escapeCatalogText(catalogRef(results[0].Source, results[0].ID))
+		if r := catalogRef(results[0].Source, results[0].ID); isShellSafeCatalogRef(r) {
+			ref = r
+		}
 	}
 	fmt.Printf("Found %d results. Add one with: mcpproxy catalog add %s\n", len(results), ref)
+	// A recipe runs a command on this machine: say so before anyone adds it.
+	var recipes []string
+	for _, r := range results {
+		if len(r.Services) > 0 {
+			recipes = append(recipes, escapeCatalogText(r.ID))
+		}
+	}
+	if len(recipes) > 0 {
+		fmt.Printf("Adding %s also adds and runs a service (a command on this machine) once the server is approved; see 'mcpproxy catalog show <ref>'.\n", strings.Join(recipes, ", "))
+	}
 }
 
 // escapeCatalogText escapes control and format runes in registry-supplied

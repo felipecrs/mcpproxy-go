@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-6 touch-44">
+  <div ref="rootEl" class="space-y-6 touch-44">
     <!-- Loading State -->
     <div v-if="loading" class="text-center py-12">
       <span class="loading loading-spinner loading-lg"></span>
@@ -292,6 +292,10 @@
         </button>
         <!-- Spec 125: shown when skills are on and the server supports them (or has records); never for a tenant. -->
         <button v-if="skillsTabVisible" role="tab" :aria-selected="activeTab === 'skills'" data-test="skills-tab" :class="['tab tab-lg min-h-11', activeTab === 'skills' ? 'tab-active' : '']" @click="activeTab = 'skills'">Skills</button>
+        <!-- Spec 146: upstream instructions review; administrators only (the core sends instructions_status to them alone). -->
+        <button v-if="instructionsTabShown" role="tab" :aria-selected="activeTab === 'instructions'" data-test="instructions-tab" :class="['tab tab-lg min-h-11', activeTab === 'instructions' ? 'tab-active' : '']" @click="activeTab = 'instructions'">
+          <span class="flex items-center gap-2">Instructions<span v-if="instructionsHeld" class="inline-block w-2.5 h-2.5 rounded-full bg-warning" data-test="instructions-tab-dot" aria-label="needs review"></span></span>
+        </button>
         <button
           role="tab" :aria-selected="activeTab === 'logs'"
           :class="['tab tab-lg min-h-11', activeTab === 'logs' ? 'tab-active' : '']"
@@ -593,7 +597,7 @@
                 :id="toolCardId(tool.name)"
                 :key="tool.name"
                 tabindex="-1"
-                class="card shadow-md transition-colors scroll-mt-24"
+                class="card shadow-md transition-colors scroll-mt-4"
                 :class="[
                   isToolEnabled(tool.name) ? 'bg-base-100' : 'bg-base-200/70 border border-base-300',
                   focusedToolName === tool.name ? 'ring-2 ring-primary ring-offset-2 ring-offset-base-100' : '',
@@ -644,6 +648,10 @@
                         v-if="findingGroupForTool(tool.name)"
                         :state="findingGroupForTool(tool.name)!.level"
                         :count="findingGroupForTool(tool.name)!.findings.length"
+                        expandable
+                        :expanded="isFindingDetailsOpen(tool.name)"
+                        :controls="findingDetailsId(tool.name)"
+                        @toggle="toggleFindingDetails(tool.name)"
                       />
                     </div>
                     <label
@@ -679,6 +687,16 @@
                       :description="tool.description"
                       :findings="findingGroupForTool(tool.name)?.findings"
                     />
+                    <!-- #2197: what the scan found on this tool — rule,
+                         severity, message, the field the match is in (with
+                         the match marked) and a link to the report. -->
+                    <ToolFindingDetails
+                      v-if="findingGroupForTool(tool.name) && isFindingDetailsOpen(tool.name)"
+                      :id="findingDetailsId(tool.name)"
+                      :findings="findingGroupForTool(tool.name)!.findings"
+                      :input-schema="tool.input_schema ?? tool.schema"
+                      :job-id="scanReport?.job_id"
+                    />
                     <AnnotationBadges
                       v-if="tool.annotations"
                       :annotations="tool.annotations"
@@ -710,6 +728,10 @@
         </div>
         <div v-else-if="activeTab === 'skills' && !skillsTabChecked" class="text-center py-8" data-test="skills-tab-checking">
           <span class="loading loading-spinner"></span>
+        </div>
+
+        <div v-if="activeTab === 'instructions' && !isTenant">
+          <InstructionsPanel :server-name="server.name" />
         </div>
 
         <!-- Logs Tab -->
@@ -1679,6 +1701,7 @@ import KVValueCell from '@/components/KVValueCell.vue'
 import TrustModeSelector from '@/components/TrustModeSelector.vue'
 import HoldEvidenceBadge from '@/components/HoldEvidenceBadge.vue'
 import ToolDescription from '@/components/ToolDescription.vue'
+import ToolFindingDetails from '@/components/ToolFindingDetails.vue'
 import FindingChip from '@/components/FindingChip.vue'
 import FlaggedToolsPanel from '@/components/FlaggedToolsPanel.vue'
 import ReviewScreen from '@/components/ReviewScreen.vue'
@@ -1689,6 +1712,8 @@ import RenameServerDialog from '@/components/RenameServerDialog.vue'
 import ServerOAuthCard from '@/components/ServerOAuthCard.vue'
 import type { AttentionTarget } from '@/utils/serverDetailFacts'
 import SkillsPanel from '@/components/skills/SkillsPanel.vue'
+import InstructionsPanel from '@/components/server/InstructionsPanel.vue'
+import { instructionsChangeIncludesServer, instructionsTabVisible } from '@/utils/instructions'
 import { useAuthStore } from '@/stores/auth'
 import { skillsChangeIncludesServer, skillsTabVisible as listingOffersSkills } from '@/utils/skills'
 import type { Hint } from '@/components/CollapsibleHintsPanel.vue'
@@ -1706,6 +1731,7 @@ import type { HealthStatusValue } from '@/types/contracts'
 import { describeIsolation } from '@/utils/isolationState'
 import { computeToolDiffSections } from '@/utils/toolDiff'
 import { groupFindingsByTool, type FlaggedToolGroup } from '@/utils/toolLocation'
+import { holdAtStart } from '@/utils/holdScroll'
 import { TRUST_MODES, type TrustMode } from '@/utils/trustMode'
 import { parseHoldEvidence } from '@/utils/holdEvidence'
 import {
@@ -1785,7 +1811,16 @@ function mutateStoreServer(fn: (s: Server) => void) {
   const s = serversStore.servers.find(srv => srv.name === props.serverName)
   if (s) fn(s)
 }
-const activeTab = ref<'tools' | 'logs' | 'config' | 'security' | 'review' | 'skills'>('tools')
+const activeTab = ref<'tools' | 'logs' | 'config' | 'security' | 'review' | 'skills' | 'instructions'>('tools')
+// Spec 146: the Instructions tab. instructions_status reaches administrators
+// only; an open ?tab=instructions link (Home attention, Review queue) keeps the
+// tab shown while the status loads.
+const instructionsTabShown = computed(() => !isTenant.value && (instructionsTabVisible(server.value?.instructions_status) || activeTab.value === 'instructions'))
+const instructionsHeld = computed(() => ['pending', 'changed'].includes(server.value?.instructions_status ?? ''))
+// The tab dot reads instructions_status from the server list; refresh it when this server's instructions change.
+function handleInstructionsChangedEvent(event: Event) {
+  if (!isTenant.value && server.value && instructionsChangeIncludesServer(event, server.value.name)) void serversStore.fetchServers(true)
+}
 
 // Spec 125: the Skills tab. The skills routes are administrator-only, so a
 // tenant principal never sees the tab and never triggers the request (a 403
@@ -1877,6 +1912,12 @@ async function checkSkillsTab(reset = true) {
 watch(activeTab, (tab) => {
   if (route.query.tab !== tab) writeTabToQuery(tab)
 })
+// A link to another tab of the same server (the review's "Open the Instructions tab") changes only the query.
+// A move to another server is the serverName watcher's (it re-checks the Skills tab first).
+watch(() => [route.params.serverName, route.query.tab] as const, ([name, tab], [prevName]) => {
+  if (name !== prevName) return
+  if (typeof tab === 'string' && tab !== activeTab.value) readTabFromQuery()
+})
 // Sets activeTab from `?tab=` (or resets it to the default when absent),
 // shared by onMounted and the props.serverName watch below. App.vue's
 // <router-view> is keyed on the auth epoch, not the route, so navigating
@@ -1888,11 +1929,13 @@ watch(activeTab, (tab) => {
 function readTabFromQuery() {
   const tabParam = route.query.tab as string
   activeTab.value =
-    tabParam && ['tools', 'logs', 'config', 'security', 'review', 'skills'].includes(tabParam)
+    tabParam && ['tools', 'logs', 'config', 'security', 'review', 'skills', 'instructions'].includes(tabParam)
       ? (tabParam as typeof activeTab.value)
       : 'tools'
   // A tenant never has the Skills tab; for everyone else the check decides.
   if (activeTab.value === 'skills' && skillsTabRefused()) activeTab.value = 'tools'
+  // A tenant never has the Instructions tab (administrator-only doors).
+  if (activeTab.value === 'instructions' && isTenant.value) activeTab.value = 'tools'
   leaveSkillsTabIfNotOffered()
 }
 const actionLoading = ref(false)
@@ -3524,6 +3567,26 @@ function findingGroupForTool(toolName: string): FlaggedToolGroup | undefined {
   return flaggedToolIndex.value.get(toolName)
 }
 
+// #2197: which tool cards have their finding details open. The chip toggles
+// one; "Show in description" and the ?tool= deep link open it.
+const openFindingDetails = ref<Set<string>>(new Set())
+
+function isFindingDetailsOpen(toolName: string): boolean {
+  return openFindingDetails.value.has(toolName)
+}
+
+function toggleFindingDetails(toolName: string, open?: boolean) {
+  const next = new Set(openFindingDetails.value)
+  const shouldOpen = open ?? !next.has(toolName)
+  if (shouldOpen) next.add(toolName)
+  else next.delete(toolName)
+  openFindingDetails.value = next
+}
+
+function findingDetailsId(toolName: string): string {
+  return `tool-finding-details-${toolName}`
+}
+
 /**
  * The tools the server currently exposes, or null while we do not yet know.
  *
@@ -3560,16 +3623,43 @@ async function showToolInDescription(toolName: string) {
     toolSearch.value = ''
   }
   focusedToolName.value = toolName
+  if (findingGroupForTool(toolName)) toggleFindingDetails(toolName, true)
+  else pendingFindingDetails.value = toolName
   await nextTick()
   const el = document.getElementById(toolCardId(toolName))
   if (!el) return
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  // Issue #2196: the card goes to the top of the page and stays there while the
+  // panels above it (flagged descriptions, quarantine notices) finish loading.
+  releaseToolCardHold()
+  const release = holdAtStart(el, rootEl.value, undefined, () => {
+    if (releaseToolCardHold === release) releaseToolCardHold = () => {}
+  })
+  releaseToolCardHold = release
   el.focus({ preventScroll: true })
 }
+const rootEl = ref<HTMLElement | null>(null)
+let releaseToolCardHold: () => void = () => {}
+// Dropping the release function too lets a card the Tools tab no longer shows be collected.
+function dropToolCardHold() {
+  releaseToolCardHold()
+  releaseToolCardHold = () => {}
+}
+watch(activeTab, (tab) => { if (tab !== 'tools') dropToolCardHold() })
+onUnmounted(dropToolCardHold)
 
 // ?tool=<name> deep-links a scan finding to the card whose description carries
 // the flagged words. Runs after the tools payload has landed (loadServerDetails
 // awaits it), so the element the focus targets actually exists.
+// A ?tool= link can land before the scan report does: the tool's finding
+// details then open once, when the report arrives (Sol c1 #2).
+const pendingFindingDetails = ref<string | null>(null)
+watch(scanReport, () => {
+  const toolName = pendingFindingDetails.value
+  if (!toolName || !scanReport.value) return
+  pendingFindingDetails.value = null
+  if (findingGroupForTool(toolName)) toggleFindingDetails(toolName, true)
+})
+
 function applyToolFocus() {
   const toolParam = route.query.tool
   const toolName = Array.isArray(toolParam) ? toolParam[0] : toolParam
@@ -4706,6 +4796,7 @@ onMounted(() => {
   window.addEventListener('mcpproxy:scan-settled', handleScanSettledEvent)
   window.addEventListener('mcpproxy:servers-changed', handleServersChangedEvent)
   window.addEventListener('mcpproxy:skills-changed', handleSkillsChangedEvent)
+  window.addEventListener('mcpproxy:instructions-changed', handleInstructionsChangedEvent)
 })
 
 // Cleanup polling on unmount
@@ -4716,5 +4807,6 @@ onUnmounted(() => {
   window.removeEventListener('mcpproxy:scan-settled', handleScanSettledEvent)
   window.removeEventListener('mcpproxy:servers-changed', handleServersChangedEvent)
   window.removeEventListener('mcpproxy:skills-changed', handleSkillsChangedEvent)
+  window.removeEventListener('mcpproxy:instructions-changed', handleInstructionsChangedEvent)
 })
 </script>

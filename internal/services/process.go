@@ -56,7 +56,7 @@ func (s *Supervisor) start(ctx context.Context, svc config.ServiceConfig, out *r
 		p.docker = command
 		if filepath.Base(command) == "docker" {
 			// mcpproxy's own PATH may lack docker (a GUI launch on macOS).
-			if path, err := shellwrap.ResolveDockerPath(s.log); err == nil {
+			if path, err := resolveDocker(s.log); err == nil {
 				p.docker = path
 			}
 		}
@@ -83,6 +83,9 @@ func (s *Supervisor) start(ctx context.Context, svc config.ServiceConfig, out *r
 	if svc.Image != "" {
 		// docker itself, not through the user's shell (a .cmd docker shim on
 		// Windows still goes through cmd.exe, as Go runs batch files).
+		if err := refuseBatchShim(p.docker, args); err != nil {
+			return nil, err
+		}
 		cmd = exec.Command(p.docker, args...)
 	} else {
 		shell, shellArgs := shellwrap.WrapWithUserShell(s.log, command, args)
@@ -181,6 +184,10 @@ func apiAtLeast(v string, major, minor int) bool {
 	return a > major || a == major && b >= minor
 }
 
+// resolveDocker finds the docker binary; a variable so tests can stand in a
+// docker.cmd shim.
+var resolveDocker = shellwrap.ResolveDockerPath
+
 // isDockerRun reports whether command and args are `docker run ...` or
 // `podman run ...`.
 func isDockerRun(command string, args []string) bool {
@@ -201,6 +208,8 @@ func readCID(cidFile string) string {
 func dockerCmd(ctx context.Context, p *process, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, p.docker, args...)
 	cmd.Env = p.env
+	// A child (the buildx plugin) can keep stdout open after docker is killed.
+	cmd.WaitDelay = 5 * time.Second
 	return cmd
 }
 
@@ -220,8 +229,15 @@ func stopContainer(ctx context.Context, p *process, log *zap.Logger) {
 func removeContainer(ctx context.Context, p *process, log *zap.Logger) {
 	cidFile := p.cidFile
 	if cid := readCID(cidFile); cid != "" {
-		if out, err := dockerCmd(ctx, p, "rm", "--force", cid).CombinedOutput(); err != nil {
-			log.Debug("Could not remove earlier service container", zap.String("container", cid), zap.Error(err), zap.ByteString("output", out))
+		// A hung daemon must not block the runner (or Restart) for good.
+		rmCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		out, err := dockerCmd(rmCtx, p, "rm", "--force", cid).CombinedOutput()
+		cancel()
+		// "No such container" means it is gone. Any other failure (daemon
+		// unreachable) keeps the file: it is the only record of the container.
+		if err != nil && !strings.Contains(strings.ToLower(string(out)), "no such container") {
+			log.Warn("Could not remove earlier service container; keeping its id file", zap.String("container", cid), zap.Error(err), zap.ByteString("output", out))
+			return
 		}
 	}
 	if err := os.Remove(cidFile); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -232,12 +248,31 @@ func removeContainer(ctx context.Context, p *process, log *zap.Logger) {
 // probeInterval is how often waitReady checks the ready URL.
 var probeInterval = 500 * time.Millisecond
 
-var probeClient = &http.Client{
-	Timeout: 2 * time.Second,
-	Transport: &http.Transport{
-		Proxy: nil, // a local service is never reached through a proxy
-	},
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+// probeHTTPClient returns the client for one readiness probe of host. A local
+// service's certificate is usually self-signed, so for a loopback host (and only
+// then) verification is off and the status code decides readiness: a
+// self-signed service that answers 503 while it warms up is not ready. For any
+// other host the certificate must verify. The probe sends a GET with no
+// credentials and reads nothing from the answer.
+func probeHTTPClient(host string) *http.Client {
+	return &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             nil, // a local service is never reached through a proxy
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: isLoopbackHost(host)}, // #nosec G402 -- loopback hosts only
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+// isLoopbackHost reports whether host (no port) is localhost or a loopback address.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // readyCheck tells when svc is ready: its ready_url answers; or, for an image,
@@ -329,12 +364,9 @@ func probe(ctx context.Context, u *url.URL) bool {
 	if err != nil {
 		return false
 	}
-	resp, err := probeClient.Do(req)
+	resp, err := probeHTTPClient(u.Hostname()).Do(req)
 	if err != nil {
-		// A certificate we can't verify (a self-signed local service) still
-		// means the service answered, and nothing is read from it.
-		var certErr *tls.CertificateVerificationError
-		return errors.As(err, &certErr)
+		return false // an https service elsewhere must present a certificate that verifies, or use tcp://
 	}
 	_ = resp.Body.Close()
 	return resp.StatusCode < http.StatusInternalServerError
@@ -402,4 +434,19 @@ func (r *ring) tail(n int) []string {
 		all = all[len(all)-n:]
 	}
 	return all
+}
+
+// refuseBatchShim refuses arguments cmd.exe would reinterpret: Go runs a
+// docker.cmd or docker.bat shim through cmd.exe.
+func refuseBatchShim(docker string, args []string) error {
+	ext := strings.ToLower(filepath.Ext(docker))
+	if ext != ".cmd" && ext != ".bat" {
+		return nil
+	}
+	for _, a := range args {
+		if strings.ContainsAny(a, "&|^%<>!\"\r\n") {
+			return fmt.Errorf("docker is a %s shim, which runs through cmd.exe: an argument with & | ^ %% < > ! or a quote cannot be passed safely (%q)", ext, a)
+		}
+	}
+	return nil
 }
